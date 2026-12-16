@@ -1,9 +1,9 @@
 {
 	"FileVersion": 3,
-	"Version": 1,
-	"VersionName": "0.1.0",
+	"Version": 2,
+	"VersionName": "0.2.0",
 	"FriendlyName": "VRArmIK",
-	"Description": "port of VRArmIK to ue4",
+	"Description": "Shoulders and elbows from a headset and two hands (Parger et al., VRST 2018)",
 	"Category": "Virtual Reality",
 	"CreatedBy": "getnamo",
 	"CreatedByURL": "",

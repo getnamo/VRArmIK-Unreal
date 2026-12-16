@@ -38,7 +38,8 @@ public class VRArmIK : ModuleRules
 				"Engine",
 				"Slate",
 				"SlateCore",
-				"SIOJson"
+				"SIOJson",
+				"Projects"
 				// ... add private dependencies that you statically link with here ...	
 			}
 			);

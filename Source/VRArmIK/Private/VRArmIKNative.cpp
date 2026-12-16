@@ -1,451 +1,264 @@
 // Copyright 2019-current Getnamo. All Rights Reserved.
 
+// Section and equation numbers are those of Parger et al., VRST 2018. The interactive testbed this was worked out in
+// (SpacerVR, Resources/VRArmIK/testbed/js/vrarmik.js) does the same steps in the same order, and Private/Tests replays
+// poses recorded from it, so change both together.
+
 #include "VRArmIKNative.h"
 #include "Misc/App.h"
-#include "Kismet/KismetMathLibrary.h"
 
-//FVRArmIKNative
-FVROneArmIK::FVROneArmIK()
+namespace
 {
-	bIsLeft = true;
-	UpperArmStartRotation = FRotator(0.f);
-	LowerArmStartRotation = FRotator(0.f);
-	WristStartRotation = FRotator(0.f);
-	HandStartRotation = FRotator(0.f);
+	double Clamp01(double X) { return FMath::Clamp(X, 0.0, 1.0); }
+	FVector Flat(const FVector& V) { return FVector(V.X, V.Y, 0.0); }
+	FVector Norm(const FVector& V, const FVector& Fallback = FVector::ZeroVector) { return V.GetSafeNormal(1e-12, Fallback); }
+
+	/** V without its part along the unit vector N */
+	FVector Reject(const FVector& V, const FVector& N) { return V - N * (V | N); }
+
+	FQuat Turn(const FVector& Axis, double Degrees) { return FQuat(Axis, FMath::DegreesToRadians(Degrees)); }
+
+	/** Share of the way to a new value after DeltaTime, for a smoothing time */
+	double SmoothingAlpha(double DeltaTime, double Time) { return Time > 0.0 ? 1.0 - FMath::Exp(-DeltaTime / Time) : 1.0; }
 }
 
-FVROneArmIK::~FVROneArmIK()
+void FVRArmIKNative::UpdateInput(const FTransform& InOrigin, const FTransform& InHandLeft, const FTransform& InHandRight, const FTransform& InHead, float DeltaTime)
 {
-}
+	const double Dt = DeltaTime < 0.f ? FApp::GetDeltaTime() : DeltaTime;
+	Body.Origin = InOrigin;
+	Body.Head = InHead;
+	Body.Left.Hand = InHandLeft;
+	Body.Right.Hand = InHandRight;
 
-void FVROneArmIK::SetArmData(FArmIKArmData& InArmData)
-{
-	ArmData = &InArmData;
-	Target = InArmData.Hand;
-	ArmDirection = bIsLeft ? FVector(0, -1.f, 0) : FVector(0, 1.f, 0);
-	UpperArmPos = InArmData.Shoulder.GetLocation();
-	LowerArmPos = InArmData.Elbow.GetLocation();
-	HandPos = InArmData.Hand.GetLocation();
-	ShoulderAnchor = InArmData.Shoulder;
+	const FHand Left{ InHandLeft.GetLocation(), InHandLeft.GetRotation() * Body.Calibrated.LeftHandRotation.Quaternion() };
+	const FHand Right{ InHandRight.GetLocation(), InHandRight.GetRotation() * Body.Calibrated.RightHandRotation.Quaternion() };
 
-	//optimization: use quaternions only
-	UpperArmRotation = (InArmData.Shoulder.GetRotation() * UpperArmStartRotation.Quaternion().Inverse()).Rotator();
-	LowerArmRotation = (InArmData.Elbow.GetRotation() * LowerArmStartRotation.Quaternion().Inverse()).Rotator();
-	HandRotation = (InArmData.Hand.GetRotation() * HandStartRotation.Quaternion().Inverse()).Rotator();
-}
+	const FNeck Neck = SolveNeck(InHead, Left, Right, Dt);
+	Body.Neck = FTransform(Neck.Rotation, Neck.Position);
+	SolveArm(Body.Left, Neck, Left, -1.0, LeftState, Dt);
+	SolveArm(Body.Right, Neck, Right, 1.0, RightState, Dt);
 
-void FVROneArmIK::SetIsLeft(bool IsLeft)
-{
-	bIsLeft = IsLeft;
-}
-
-void FVROneArmIK::CalculateIK()
-{
-	UpdateUpperArmPosition();
-	CalcElbowInnerAngle();
-	RotateShoulder();
-	CorrectElbowRotation();
-	if (ElbowSettings.bCalcElbowAngle)
+	if (OnIKUpdated)
 	{
-		PositionElbow();
-		if (ElbowCorrectionSettings.bUseFixedElbowWhenNearShoulder)
+		OnIKUpdated(Body);
+	}
+}
+
+// 3.1: the neck hangs off the headset, the chest faces the hands
+FVRArmIKNative::FNeck FVRArmIKNative::SolveNeck(const FTransform& Head, const FHand& Left, const FHand& Right, double DeltaTime)
+{
+	const FVector HeadPosition = Head.GetLocation();
+	const FQuat HeadRotation = Head.GetRotation();
+	const FVector Look = HeadRotation.GetForwardVector();
+	const FVector LookFlat = FMath::Abs(Look.Z) < 0.9 ? Look : HeadRotation.GetUpVector() * -FMath::Sign(Look.Z);
+	const FVector HeadForward = Norm(Flat(LookFlat), FVector::ForwardVector);
+	const double HeadYaw = FMath::RadiansToDegrees(FMath::Atan2(HeadForward.Y, HeadForward.X));
+
+	// yaw: the sum of the normalized directions from the head to the hands
+	const auto Toward = [&](const FHand& Hand)
+	{
+		const FVector Direction = Flat(Hand.Position - HeadPosition);
+		return Direction / FMath::Max(Direction.Size(), FMath::Max(1e-3, (double)Settings.NearHandDistance));
+	};
+	const FVector Sum = Toward(Left) + Toward(Right);
+	double FromHead = Sum.Size() > 1e-3 ? FRotator::NormalizeAxis(FMath::RadiansToDegrees(FMath::Atan2(Sum.Y, Sum.X)) - HeadYaw) : 0.0;
+
+	// It points out of the back when both hands are behind it. Near the side that is ambiguous: keep the last facing.
+	bool bFlip = FMath::Abs(FromHead) > 90.0;
+	if (ChestYaw.IsSet() && FMath::Abs(FMath::Abs(FromHead) - 90.0) < Settings.YawFlipMargin)
+	{
+		bFlip = FMath::Abs(FRotator::NormalizeAxis(HeadYaw + FromHead - ChestYaw.GetValue())) > 90.0;
+	}
+	if (bFlip)
+	{
+		FromHead = FRotator::NormalizeAxis(FromHead + 180.0);
+	}
+	// Arms spread wide (a T-pose) leave no direction in the sum, so the head's takes over
+	FromHead *= Clamp01(Sum.Size() / FMath::Max(1e-3f, Settings.MinHandDirection));
+
+	double Yaw = HeadYaw + FMath::Clamp(FromHead, -(double)Settings.MaxHeadYaw, (double)Settings.MaxHeadYaw);
+	if (ChestYaw.IsSet())
+	{
+		Yaw = ChestYaw.GetValue() + FRotator::NormalizeAxis(Yaw - ChestYaw.GetValue()) * SmoothingAlpha(DeltaTime, Settings.YawSmoothing);
+	}
+	Yaw = FRotator::NormalizeAxis(Yaw);
+	ChestYaw = Yaw;
+
+	// pitch, equation 2: crouching leans the chest forward, more so when looking down
+	const double LookDown = -FMath::RadiansToDegrees(FMath::Asin(FMath::Clamp(Look.Z, -1.0, 1.0)));
+	const double Height = FMath::Max(1.f, Body.Calibrated.Height);
+	const double Crouch = (Height - HeadPosition.Z) / Height;
+	const double Pitch = FMath::Clamp(Crouch * (Settings.NeckPitchScale + Settings.NeckPitchHeadWeight * LookDown), 0.0, (double)Settings.MaxNeckPitch);
+
+	return { HeadPosition + HeadRotation * Settings.HeadToNeck, Turn(FVector::UpVector, Yaw) * Turn(FVector::RightVector, Pitch) };
+}
+
+// 3.2: once the hand is far enough the shoulder turns forward and up after it, equation 3
+FVector FVRArmIKNative::SolveShoulder(const FNeck& Neck, const FVector& Hand, double Side) const
+{
+	const double ArmLength = Body.Calibrated.ArmLength();
+	const FVector Neutral(0.0, Side * Body.Calibrated.ShoulderWidth * 0.5, 0.0);
+	const FVector ToHand = Neck.Rotation.UnrotateVector(Hand - (Neck.Position + Neck.Rotation * Neutral)) / ArmLength;
+	const double Yaw = FMath::Clamp(Settings.ShoulderScale * (ToHand.X - Settings.ShoulderThreshold), 0.0, (double)Settings.MaxShoulderAngle);
+	const double Roll = FMath::Clamp(Settings.ShoulderScale * (ToHand.Z - Settings.ShoulderThreshold), 0.0, (double)Settings.MaxShoulderAngle);
+
+	const FQuat Rotation = Turn(FVector::UpVector, -Side * Yaw) * Turn(FVector::ForwardVector, Side * Roll);
+	FVector Position = Neck.Position + Neck.Rotation * (Rotation * Neutral);
+	const FVector Reach = Hand - Position;
+	const double Stretch = Reach.Size() - ArmLength;
+	if (Settings.bReachWithShoulder && Stretch > 0.0)
+	{
+		Position += Norm(Reach) * Stretch;
+	}
+	return Position;
+}
+
+// Equation 4. The hand is in the shoulder's frame in arm lengths, as [forward, inward, up]
+double FVRArmIKNative::SwivelFromHand(const FVector& Hand) const
+{
+	if (Settings.SwivelModel == EVRArmIKSwivelModel::ReleasedCode)
+	{
+		const double Swivel = 135.0 - 60.0 * Hand.Z - 50.0 * FMath::Max(Hand.Y + 0.1, 0.0)
+			+ (Hand.Z > 0.0 ? 260.0 : 100.0) * Hand.Z * FMath::Max(0.6 - Hand.X, 0.0);
+		return Swivel < 23.0 ? 13.0 + 10.0 * (1.0 - FMath::Loge(1.0 + 23.0 - Swivel) * 3.0) : Swivel;
+	}
+	double Swivel = Settings.SwivelOffset;
+	for (int32 Axis = 0; Axis < 3; ++Axis)
+	{
+		Swivel += FMath::Max(0.0, Hand[Axis] * Settings.SwivelWeights[Axis] + Settings.SwivelBiases[Axis]);
+	}
+	return FMath::Clamp(Swivel, (double)Settings.MinSwivel, (double)Settings.MaxSwivel);
+}
+
+// The circle the elbow can be on (figure 5)
+FVRArmIKNative::FSwivelFrame FVRArmIKNative::MakeSwivelFrame(const FVector& Shoulder, const FVector& Hand, double Side, const FVector& Up, const FVector& Forward)
+{
+	FSwivelFrame Frame;
+	Frame.Axis = Norm(Hand - Shoulder, -Up);
+	Frame.Top = Norm(Reject(Up, Frame.Axis), Norm(Reject(Forward, Frame.Axis)));
+	Frame.Out = (Frame.Top ^ Frame.Axis) * Side;
+	return Frame;
+}
+
+FVector FVRArmIKNative::SwivelDirection(const FSwivelFrame& Frame, double Swivel)
+{
+	const double Radians = FMath::DegreesToRadians(Swivel);
+	return Frame.Top * FMath::Cos(Radians) + Frame.Out * FMath::Sin(Radians);
+}
+
+double FVRArmIKNative::SwivelAngle(const FSwivelFrame& Frame, const FVector& Direction)
+{
+	return FMath::RadiansToDegrees(FMath::Atan2(Direction | Frame.Out, Direction | Frame.Top));
+}
+
+// The cosine rule gives how far along the arm and how far out the elbow is
+FVector FVRArmIKNative::PlaceElbow(const FVector& Shoulder, const FVector& Hand, const FVector& Direction) const
+{
+	const double Upper = Body.Calibrated.UpperArmLength();
+	const double Lower = Body.Calibrated.LowerArmLength();
+	const FVector ToHand = Hand - Shoulder;
+	const double Length = FMath::Clamp(ToHand.Size(), FMath::Abs(Upper - Lower) + 1e-3, Upper + Lower);
+	const double Along = (Length * Length + Upper * Upper - Lower * Lower) / (2.0 * Length);
+	return Shoulder + Norm(ToHand, FVector::DownVector) * Along + Direction * FMath::Sqrt(FMath::Max(0.0, Upper * Upper - Along * Along));
+}
+
+// T-pose relative rotation of a bone that points along Along and bends around Hinge
+FQuat FVRArmIKNative::BoneRotation(const FVector& Along, const FVector& Hinge, double Side)
+{
+	const FVector Y = Along * Side;
+	return FMatrix(Y ^ Hinge, Y, Hinge, FVector::ZeroVector).ToQuat();
+}
+
+// 3.3: the elbow's swivel angle in three steps, then the joints
+void FVRArmIKNative::SolveArm(FArmIKArmData& Arm, const FNeck& Neck, const FHand& Hand, double Side, FArmState& State, double DeltaTime) const
+{
+	const FVector Shoulder = SolveShoulder(Neck, Hand.Position, Side);
+	const double ArmLength = Body.Calibrated.ArmLength();
+	const FSwivelFrame Frame = MakeSwivelFrame(Shoulder, Hand.Position, Side, Neck.Rotation.GetUpVector(), Neck.Rotation.GetForwardVector());
+	const FVector Local = Neck.Rotation.UnrotateVector(Hand.Position - Shoulder);
+
+	// step 1: from where the hand is
+	double Swivel = SwivelFromHand(FVector(Local.X, -Side * Local.Y, Local.Z) / ArmLength);
+
+	// step 2: near the shoulder's vertical axis a small hand movement would spin the arm, and behind the shoulder the
+	// model doesn't hold, so blend to a fixed direction there
+	if (Settings.bFixedElbowNearAxis)
+	{
+		const double Weight = FMath::Max(Clamp01(1.0 - FVector2D(Local.X, Local.Y).Size() / FMath::Max(1e-3f, Settings.AxisBlendDistance)),
+			Clamp01(1.0 - Local.X / FMath::Max(1e-3f, Settings.BehindBlendDistance)));
+		const FVector Fixed = Neck.Rotation * FVector(Settings.FixedElbow.X, Side * Settings.FixedElbow.Y, Settings.FixedElbow.Z);
+		Swivel = SwivelAngle(Frame, FMath::Lerp(SwivelDirection(Frame, Swivel), Fixed, Weight));
+	}
+
+	const auto ForearmRotation = [&](const FVector& Elbow, const FVector& Direction)
+	{
+		return BoneRotation(Norm(Hand.Position - Elbow, Frame.Axis), (Frame.Axis ^ Direction) * Side, Side);
+	};
+
+	// step 3: turn the elbow to relieve the wrist, equation 5
+	if (Settings.bWristCorrection)
+	{
+		const FVector Direction = SwivelDirection(Frame, Swivel);
+		const FQuat InForearm = ForearmRotation(PlaceElbow(Shoulder, Hand.Position, Direction), Direction).Inverse() * Hand.Rotation;
+		const double Pronation = FRotator::NormalizeAxis(2.0 * FMath::RadiansToDegrees(FMath::Atan2(InForearm.Y, InForearm.W)));
+		const FVector Fingers = InForearm * FVector::RightVector;
+		const double Bend = Side * FMath::RadiansToDegrees(FMath::Atan2(Fingers.Z, FVector2D(Fingers.X, Fingers.Y).Size()));
+
+		double Correction = 0.0;
+		Correction -= Settings.PronationScale * FMath::Square(FMath::Max(0.0, Pronation - Settings.PronationThreshold));
+		Correction += Settings.SupinationScale * FMath::Square(FMath::Max(0.0, -Pronation - Settings.SupinationThreshold));
+		Correction *= Clamp01((180.0 - FMath::Abs(Pronation)) / 30.0);	// no jump where the twist wraps around
+		const double Over = FMath::Max(0.0, FMath::Abs(Bend) - Settings.WristBendThreshold);
+		Correction -= FMath::Sign(Bend) * Settings.WristBendScale * Over * Over * Clamp01((180.0 - FMath::Abs(Bend)) / 30.0);
+		Correction = FMath::Clamp(Correction, -(double)Settings.MaxWristCorrection, (double)Settings.MaxWristCorrection);
+
+		if (State.WristCorrection.IsSet())
 		{
-			CorrectElbowAfterPositioning();
+			Correction = FMath::Lerp(State.WristCorrection.GetValue(), Correction, SmoothingAlpha(DeltaTime, Settings.WristSmoothing));
 		}
-		if (HandSettings.bRotateElbowWithHandRight)
-		{
-			RotateElbowWithHandRight();
-		}
-		if (HandSettings.bRotateElbowWithHandForward)
-		{
-			RotateElbowWithHandForward();
-		}
-		RotateHand();
-	}
-}
-
-void FVROneArmIK::UpdateArmAndTurnElbowUp()
-{
-	UpdateUpperArmPosition();
-	CalcElbowInnerAngle();
-	RotateShoulder();
-	CorrectElbowRotation();
-}
-
-void FVROneArmIK::UpdateUpperArmPosition()
-{
-	//not used
-}
-
-void FVROneArmIK::CalcElbowInnerAngle()
-{
-	FRotator EulerAngles;
-	
-	float TargetShoulderDistance = (Target.GetLocation() - UpperArmPos).Size();
-	float InnerAngle;
-
-	if (TargetShoulderDistance > ArmData->ArmLength())
-	{
-		InnerAngle = 0.f;
-	}
-	else
-	{
-		InnerAngle =	FMath::RadiansToDegrees(
-							FMath::Acos(
-								FMath::Clamp(
-									(FMath::Pow(ArmData->UpperArmLength(), 2.f)
-									+ FMath::Pow(ArmData->LowerArmLength(), 2.f)
-									- FMath::Pow(TargetShoulderDistance, 2.f))
-									/ (2.f * ArmData->UpperArmLength() * ArmData->LowerArmLength())
-								, -1.f, 1.f)
-							)
-						);
-
-		if (bIsLeft)
-		{
-			InnerAngle = 180.f - InnerAngle;
-		}
-		else
-		{
-			InnerAngle = 180.f + InnerAngle;
-		}
-		if (FMath::IsNaN(InnerAngle))
-		{
-			InnerAngle = 180.f;
-		}
-	}
-	EulerAngles.Yaw = InnerAngle;
-	NextLowerArmAngle = EulerAngles;
-}
-
-void FVROneArmIK::RotateShoulder()
-{
-	FRotator EulerAngles;
-	FVector TargetShoulderDirection = (Target.GetLocation() - UpperArmPos);
-	TargetShoulderDirection.Normalize();
-	float TargetShoulderDistance = (Target.GetLocation() - UpperArmPos).Size();
-
-	EulerAngles.Yaw =	FMath::RadiansToDegrees(
-							(bIsLeft ? -1.f : 1.f) *
-							FMath::Acos(
-								FMath::Clamp(
-									(FMath::Pow(TargetShoulderDistance, 2.f)
-									+ FMath::Pow(ArmData->UpperArmLength(), 2.f)
-									- FMath::Pow(ArmData->LowerArmLength(), 2.f))
-									/ (2.f * TargetShoulderDistance * ArmData->UpperArmLength())
-								, -1.f, 1.f)
-							)
-						);
-
-	if (FMath::IsNaN(EulerAngles.Yaw))
-	{
-		EulerAngles.Yaw = 0.f;
-	}
-		
-	UpperArmRotation = UKismetMathLibrary::FindLookAtRotation(ArmDirection, TargetShoulderDirection);	// FRotationMatrix::MakeFromX(TargetShoulderDirection - ArmDirection).Rotator();
-	ArmData->Shoulder.SetRotation(FQuat(LowerArmRotation.Quaternion() * FVector(0, 0, 1.f), FMath::DegreesToRadians(EulerAngles.Yaw)) * ArmData->Shoulder.GetRotation());	//NB: changed degrees to rad
-	LowerArmRotation = (UpperArmRotation.Quaternion() * NextLowerArmAngle.Quaternion() * LowerArmStartRotation.Quaternion()).Rotator();
-}
-
-float FVROneArmIK::GetElbowTargetAngle()
-{
-	FVector LocalHandPosNormalized = ShoulderAnchor.InverseTransformPosition(HandPos) / ArmData->ArmLength();
-
-	//angle from Y
-	float Angle = ElbowSettings.yWeight * LocalHandPosNormalized.Y + ElbowSettings.OffsetAngle;
-
-	//angle from Z
-	if (LocalHandPosNormalized.Y > 0)
-	{
-		Angle += ElbowSettings.zWeightTop * (
-			FMath::Max(ElbowSettings.zDistanceStart - LocalHandPosNormalized.Z, 0.f) *
-			FMath::Max(LocalHandPosNormalized.Y, 0.F));
-	}
-	else
-	{
-		Angle += ElbowSettings.zWeightBottom * (
-			FMath::Max(ElbowSettings.zDistanceStart - LocalHandPosNormalized.Z, 0.f) *
-			FMath::Max(-LocalHandPosNormalized.Y, 0.F));
+		State.WristCorrection = Correction;
+		Swivel += Correction;
+		Arm.ForearmTwist = Pronation;
 	}
 
-	//angle from x
-	Angle += ElbowSettings.xWeight * FMath::Max(
-		LocalHandPosNormalized.X * (bIsLeft ? 1.f : -1.f) + ElbowSettings.xDistanceStart, 0.f);
-
-	if (ElbowSettings.bClampElbowAngle)
-	{
-		if (ElbowSettings.bSoftClampElbowAngle)
-		{
-			if (Angle < ElbowSettings.MinAngle + ElbowSettings.SoftClampRange)
-			{
-				float a = ElbowSettings.MinAngle + ElbowSettings.SoftClampRange - Angle;
-				Angle = ElbowSettings.MinAngle + ElbowSettings.SoftClampRange * (1.f - FMath::Loge(1.f + a) * 3.f);
-			}
-		}
-		else
-		{
-			Angle = FMath::Clamp(Angle, ElbowSettings.MinAngle, ElbowSettings.MaxAngle);
-		}
-	}
-
-	return Angle;
+	const FVector Direction = SwivelDirection(Frame, Swivel);
+	const FVector Elbow = PlaceElbow(Shoulder, Hand.Position, Direction);
+	const FVector Hinge = (Frame.Axis ^ Direction) * Side;
+	Arm.Shoulder = FTransform(BoneRotation(Norm(Elbow - Shoulder, Frame.Axis), Hinge, Side), Shoulder);
+	Arm.Elbow = FTransform(ForearmRotation(Elbow, Direction), Elbow);
+	Arm.Swivel = FRotator::NormalizeAxis(Swivel);
 }
 
-void FVROneArmIK::CorrectElbowRotation()
+void FVRArmIKNative::PollArmIKTransforms(FArmIKBodyData& OutTransforms) const
 {
-	const FArmIKBeforePositioningSettings& s = BeforePositioningSettings;
-
-	FVector LocalTargetPos = ShoulderAnchor.InverseTransformPosition(Target.GetLocation()) / ArmData->ArmLength();
-	float ElbowOutsideFactor = FMath::Clamp(
-		FMath::Clamp((s.StartBelowZ - LocalTargetPos.Z) / FMath::Abs(s.StartBelowZ) * 0.5f, 0.f, 1.f) *
-		FMath::Clamp((LocalTargetPos.Y - s.StartAboveY) / FMath::Abs(s.StartAboveY), 0.f, 1.f) *
-		FMath::Clamp( 1.f - LocalTargetPos.X * (bIsLeft ? -1.f: 1.f), 0.f, 1.f)
-		, 0.f, 1.f) * s.Weight;
-
-	FVector ShoulderHandDirection = (UpperArmPos - HandPos);
-	ShoulderHandDirection.Normalize();
-	FVector TargetDir = ArmData->Shoulder.GetRotation() * (FVector(0, 0, 1) + (s.bCorrectElbowOutside ? (ArmDirection + FVector(1, 0, 0) * -0.2f) * ElbowOutsideFactor : FVector(0)));
-	FVector Cross = FVector::CrossProduct(ShoulderHandDirection, TargetDir * 100000.f);	//x100 of unity
-	
-	FVector UpperArmUp = UpperArmRotation.Quaternion() * FVector(0, 0, 1);
-
-	float ElbowTargetUp = FVector::DotProduct(UpperArmUp, TargetDir);
-	float ElbowAngle = AngleBetween(Cross, UpperArmUp) + (bIsLeft ? 0.f : 180.f);
-	FQuat Rotation = FQuat(ShoulderHandDirection, FMath::DegreesToRadians(ElbowAngle * FMath::Sign(ElbowTargetUp)));
-	ArmData->Shoulder.SetRotation(Rotation * ArmData->Shoulder.GetRotation());
-}
-
-//reduces calculation problems when hand is moving around shoulder XZ coordinates -> forces elbow to be outside of body
-void FVROneArmIK::CorrectElbowAfterPositioning()
-{
-	const FArmIKElbowCorrectionSettings& s = ElbowCorrectionSettings;
-	FVector LocalTargetPos = ShoulderAnchor.InverseTransformPosition(Target.GetLocation()) / ArmData->ArmLength();
-	FVector ShoulderHandDirection = (UpperArmPos - HandPos);
-	ShoulderHandDirection.Normalize();
-	FVector ElbowPos = s.LocalElbowPos;
-
-	if (bIsLeft)
-	{
-		ElbowPos.X *= -1.f;
-	}
-
-	FVector TargetDir = ArmData->Shoulder.GetRotation() * ElbowPos.GetSafeNormal();
-	FVector Cross = FVector::CrossProduct(ShoulderHandDirection, TargetDir);
-
-	FVector UpperArmUp = UpperArmRotation.Quaternion() * FVector(0, 0, 1);
-
-	FVector Distance = Target.GetLocation() - UpperArmPos;
-	Distance = Distance.Size() * ArmData->Shoulder.InverseTransformVectorNoScale(Distance / Distance.Size());
-
-	float Weight = FMath::Clamp(
-		FMath::Clamp((s.StartBelowDistance - FVector(Distance.X, 0, Distance.Z).Size() / ArmData->ArmLength()) / s.StartBelowDistance, 0.f, 1.f) * 
-		s.Weight +
-		FMath::Clamp((-Distance.Z + 0.1f) * 3.f, 0.f, 1.f) * 
-		FMath::Clamp((s.StartBelowY - LocalTargetPos.Y) / s.StartBelowY, 0.f, 1.f)
-		, 0.f, 1.f);
-
-	float ElbowTargetUp = UpperArmUp | TargetDir;
-	float ElbowAngle2 = AngleBetween(Cross, UpperArmUp) + (bIsLeft ? 0.f : 180.f);
-
-	FQuat Rotation = FQuat(ShoulderHandDirection, ElbowAngle2 * ToSignedEulerAngle(FMath::Sign(ElbowTargetUp)) * FMath::Clamp(Weight, 0.f, 1.f));
-	ArmData->Shoulder.SetRotation(Rotation * ArmData->Shoulder.GetRotation());
-}
-
-void FVROneArmIK::RotateElbow(float Angle)
-{
-	FVector ShoulderHandDirection = (UpperArmPos - HandPos);
-	ShoulderHandDirection.Normalize();
-
-	FQuat Rotation = FQuat(ShoulderHandDirection, FMath::DegreesToRadians(Angle));
-	UpperArmRotation = (Rotation * UpperArmRotation.Quaternion()).Rotator();
-}
-
-void FVROneArmIK::PositionElbow()
-{
-	float TargetElbowAngle = GetElbowTargetAngle();
-	RotateElbow(TargetElbowAngle);
-}
-
-
-
-void FVROneArmIK::RotateElbowWithHandRight()
-{
-	const FArmIKHandSettings& s = HandSettings;
-	FVector HandUpVec = Target.GetRotation().GetUpVector();
-	float ForwardAngle = AngleBetweenWithForwardAxis(
-		LowerArmRotation.Quaternion() * FVector::RightVector, 
-		Target.GetRotation() * FVector::RightVector,
-		LowerArmRotation.Quaternion() * FVector::UpVector,
-		LowerArmRotation.Quaternion() * FVector::ForwardVector);
-
-	// todo reduce influence if hand local forward rotation is high (hand tilted inside)
-	FQuat HandForwardRotation = FQuat(LowerArmRotation.Quaternion() * FVector::ForwardVector, FMath::DegreesToRadians(-ForwardAngle));	//should this not have deg2rad?
-	HandUpVec = HandForwardRotation * HandUpVec;
-
-	float ElbowTargetAngle = AngleBetweenWithForwardAxis(
-		LowerArmRotation.Quaternion() * FVector::UpVector,
-		HandUpVec,
-		LowerArmRotation.Quaternion() * FVector::ForwardVector,
-		LowerArmRotation.Quaternion() * ArmDirection);
-
-	float DeltaElbow = (ElbowTargetAngle + (bIsLeft ? -s.HandDeltaOffset : s.HandDeltaOffset)) / 180.f;
-
-	DeltaElbow = FMath::Sign(DeltaElbow) * FMath::Pow(FMath::Abs(DeltaElbow), s.HandDeltaPow) * 180.f * s.HandDeltaFactor;
-	
-	//todo: feed in deltatime
-	float DeltaTime = FApp::GetDeltaTime();
-	InterpolatedDeltaElbow = FMath::Lerp(InterpolatedDeltaElbow, DeltaElbow, DeltaTime / s.RotateElbowWithHandDelay);
-	RotateElbow(InterpolatedDeltaElbow);
-}
-
-void FVROneArmIK::RotateElbowWithHandForward()
-{
-	const FArmIKHandSettings& s = HandSettings;
-	FVector HandRightVec = Target.GetRotation() * ArmDirection;
-
-	float ElbowTargetAngleForward = AngleBetweenWithForwardAxis(
-		LowerArmRotation.Quaternion() * ArmDirection,
-		HandRightVec,
-		LowerArmRotation.Quaternion().GetUpVector(),
-		LowerArmRotation.Quaternion().GetForwardVector()
-	);
-
-	float DeltaElbowForward = (ElbowTargetAngleForward + (bIsLeft ? -s.HandDeltaForwardOffset : s.HandDeltaForwardOffset)) / 180.f;
-
-	if (FMath::Abs(DeltaElbowForward) < s.HandDeltaForwardDeadzone)
-	{
-		DeltaElbowForward = 0.f;
-	}
-	else
-	{
-		DeltaElbowForward = (DeltaElbowForward - FMath::Sign(DeltaElbowForward) * s.HandDeltaForwardDeadzone) / (1.f - s.HandDeltaForwardDeadzone);
-	}
-
-	//todo: feed in deltatime
-	float DeltaTime = FApp::GetDeltaTime();
-	DeltaElbowForward = FMath::Sign(DeltaElbowForward) * FMath::Pow(FMath::Abs(DeltaElbowForward), s.HandDeltaForwardPow) * 180.f;
-	InterpolatedDeltaElbowForward = FMath::Lerp(InterpolatedDeltaElbowForward, DeltaElbowForward, DeltaTime / s.RotateElbowWithHandDelay);
-
-	float SignedInterpolated = ToSignedEulerAngle(InterpolatedDeltaElbowForward);
-	RotateElbow(SignedInterpolated * s.HandDeltaForwardFactor);
-}
-
-void FVROneArmIK::RotateHand()
-{
-	if (HandSettings.bUseWristRotation)
-	{
-		FVector HandUpVec = Target.GetRotation().GetUpVector();
-		float ForwardAngle = AngleBetweenWithForwardAxis(
-			LowerArmRotation.Quaternion().GetRightVector(),
-			Target.GetRotation().GetRightVector(),
-			LowerArmRotation.Quaternion().GetUpVector(),
-			LowerArmRotation.Quaternion().GetForwardVector()
-		);
-
-		// todo reduce influence if hand local forward rotation is high (hand tilted inside)
-		FQuat HandForwardRotation = FQuat(LowerArmRotation.Quaternion().GetForwardVector(), -ForwardAngle);
-		HandUpVec = HandForwardRotation * HandUpVec;
-
-		float ElbowTargetAngle = AngleBetweenWithForwardAxis(
-			LowerArmRotation.Quaternion().GetUpVector(),
-			HandUpVec,
-			LowerArmRotation.Quaternion().GetForwardVector(),
-			LowerArmRotation.Quaternion() * ArmDirection
-		);
-
-		ElbowTargetAngle = FMath::Clamp(ElbowTargetAngle, -90.f, 90.f);
-		
-		/* this part is ignored for now
-		if (arm.wrist1 != null)
-			setWrist1Rotation(Quaternion.AngleAxis(elbowTargetAngle * .3f, lowerArmRotation * armDirection) * lowerArmRotation);
-		if (arm.wrist2 != null)
-			setWrist2Rotation(Quaternion.AngleAxis(elbowTargetAngle * .8f, lowerArmRotation * armDirection) * lowerArmRotation);
-		*/
-	}
-	
-	HandRotation = Target.Rotator();
-}
-
-float FVROneArmIK::AngleBetween(const FVector& A, const FVector& B)
-{
-	return FMath::RadiansToDegrees(acosf(A | B));
-}
-
-float FVROneArmIK::AngleBetweenWithForwardAxis(const FVector& A, const FVector& B, const FVector& Forward, const FVector& Axis)
-{
-	FVector TempForward = Forward;
-	float AngleA = CustomAxisAngle(A, TempForward, Axis);
-	float AngleB = CustomAxisAngle(B, TempForward, Axis);
-	
-	return FMath::FindDeltaAngleDegrees(AngleA, AngleB);
-}
-
-float FVROneArmIK::CustomAxisAngle(const FVector& A, FVector& Forward, const FVector& Axis)
-{
-	FVector Right = FVector::CrossProduct(Axis, Forward);
-	Forward = FVector::CrossProduct(Right, Axis);
-	return FMath::Atan2(A | Right, FMath::RadiansToDegrees(A | Forward)); //not sure if we need that conversion vs unity
-}
-
-float FVROneArmIK::ToSignedEulerAngle(float InFloat)
-{
-	float result = ToPositiveEulerAngle(InFloat);
-	if (result > 180.f) 
-	{
-		result = result - 360.f;
-	}
-	return result;
-}
-
-float FVROneArmIK::ToPositiveEulerAngle(float InFloat)
-{
-	return FMath::Fmod(FMath::Fmod(InFloat, 360.f) + 360.f, 360.f);
-}
-
-//FVRArmIKNative
-FVRArmIKNative::FVRArmIKNative()
-{
-	LeftIK.SetIsLeft(true);
-	RightIK.SetIsLeft(false);
-}
-
-FVRArmIKNative::~FVRArmIKNative()
-{
-
-}
-
-void FVRArmIKNative::UpdateInput(const FTransform& InOrigin, const FTransform& InHandLeft, const FTransform& InHandRight, const FTransform& InHead)
-{
-	BodyTransforms.Origin = InOrigin;
-	BodyTransforms.Left.Hand = InHandLeft;
-	BodyTransforms.Right.Hand = InHandRight;
-	BodyTransforms.Head = InHead;
-
-	//do IK per arm
-	LeftIK.SetArmData(BodyTransforms.Left);
-	RightIK.SetArmData(BodyTransforms.Right);
-
-	LeftIK.CalculateIK();
-	RightIK.CalculateIK();
-
-	//callback
-	if (OnIKUpdated != nullptr)
-	{
-		OnIKUpdated(BodyTransforms);
-	}
-}
-
-void FVRArmIKNative::PollArmIKTransforms(FArmIKBodyData& OutTransforms)
-{
-	OutTransforms = BodyTransforms;
+	OutTransforms = Body;
 }
 
 void FVRArmIKNative::CalibrateAtTPose()
 {
-	BodyTransforms.Calibrate();
+	const FArmIKBodyCalibration Previous = Body.Calibrated;
+	Body.Calibrate();
+	if (!Body.Calibrated.IsPlausible())
+	{
+		Body.Calibrated = Previous;
+	}
+	ResetSmoothing();
 }
 
-void FVRArmIKNative::CalibrateFromSaved(const FArmIKBodyCalibration& SavedData)
+bool FVRArmIKNative::CalibrateFromSaved(const FArmIKBodyCalibration& SavedData)
 {
-	BodyTransforms.Calibrated = SavedData;
+	if (!SavedData.IsPlausible())
+	{
+		return false;
+	}
+	Body.Calibrated = SavedData;
+	ResetSmoothing();
+	return true;
+}
+
+void FVRArmIKNative::ResetSmoothing()
+{
+	ChestYaw.Reset();
+	LeftState = FArmState();
+	RightState = FArmState();
 }

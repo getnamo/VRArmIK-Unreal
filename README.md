@@ -1,4 +1,4 @@
-# VRArmIK-ue4
+# VRArmIK-Unreal
 
 Shoulders and elbows from a headset and two hands, for Unreal Engine. An implementation of
 [Human Upper-Body Inverse Kinematics for Increased Embodiment in Consumer-Grade Virtual Reality](https://www.markussteinberger.net/papers/HumanUpperBodyIK.pdf)
